@@ -8,7 +8,7 @@ def divide(numerator, denominator):
     assert numerator % denominator == 0
     return numerator // denominator
 
-
+# 线性层基类
 class LinearBase(nn.Module):
 
     def __init__(
@@ -16,10 +16,10 @@ class LinearBase(nn.Module):
         input_size: int,
         output_size: int,
         bias: bool = False,
-        tp_dim: int | None = None,
+        tp_dim: int | None = None, # 0=列切, 1=行切, None=不切
     ):
         super().__init__()
-        self.tp_dim = tp_dim
+        self.tp_dim = tp_dim 
         self.tp_rank = dist.get_rank()
         self.tp_size = dist.get_world_size()
         self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -34,23 +34,7 @@ class LinearBase(nn.Module):
         raise NotImplementedError
 
 
-class ReplicatedLinear(LinearBase):
-
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        bias: bool = False,
-    ):
-        super().__init__(input_size, output_size, bias)
-
-    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        param.data.copy_(loaded_weight)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight, self.bias)
-
-
+# TP 按列切
 class ColumnParallelLinear(LinearBase):
 
     def __init__(
@@ -60,8 +44,10 @@ class ColumnParallelLinear(LinearBase):
         bias: bool = False,
     ):
         tp_size = dist.get_world_size()
+        # 继承的时候就指定输出维度为 divide(output_size, tp_size)
         super().__init__(input_size, divide(output_size, tp_size), bias, 0)
 
+    # 加载切片权重
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         shard_size = param_data.size(self.tp_dim)
@@ -69,8 +55,40 @@ class ColumnParallelLinear(LinearBase):
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
         param_data.copy_(loaded_weight)
 
+    # 只做 forward，不做集合通信
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight, self.bias)
+
+
+# TP 按行切
+class RowParallelLinear(LinearBase):
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        bias: bool = False,
+    ):
+        tp_size = dist.get_world_size()
+        super().__init__(divide(input_size, tp_size), output_size, bias, 1)
+
+    # 加载切片权重
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        param_data = param.data
+        if param_data.ndim == 1:
+            param_data.copy_(loaded_weight)
+            return
+        shard_size = param_data.size(self.tp_dim)
+        start_idx = self.tp_rank * shard_size
+        loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
+        param_data.copy_(loaded_weight)
+
+    # 先做 forward，如果 tp_size > 1，就做 dist.all_reduce(y)。
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
+        if self.tp_size > 1:
+            dist.all_reduce(y)
+        return y
 
 
 class MergedColumnParallelLinear(ColumnParallelLinear):
@@ -81,7 +99,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         output_sizes: list[int],
         bias: bool = False,
     ):
-        self.output_sizes = output_sizes
+        self.output_sizes = output_sizes # [output_size, output_size]
         super().__init__(input_size, sum(output_sizes), bias)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
@@ -105,9 +123,9 @@ class QKVParallelLinear(ColumnParallelLinear):
     ):
         tp_size = dist.get_world_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
-        self.head_size = head_size
-        self.num_heads = divide(total_num_heads, tp_size)
-        self.num_kv_heads = divide(total_num_kv_heads, tp_size)
+        self.head_size = head_size # 每个 head 的维度
+        self.num_heads = divide(total_num_heads, tp_size) # 每卡 Q head 数
+        self.num_kv_heads = divide(total_num_kv_heads, tp_size) # 每卡 KV head 数
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
         super().__init__(hidden_size, output_size, bias)
 
@@ -128,7 +146,8 @@ class QKVParallelLinear(ColumnParallelLinear):
         param_data.copy_(loaded_weight)
 
 
-class RowParallelLinear(LinearBase):
+# 继承 LinearBase。按 [output_size, input_size] 建出完整的 weight，并给参数挂上 weight_loader，加载 checkpoint 时就会调用这个方法。
+class ReplicatedLinear(LinearBase):
 
     def __init__(
         self,
@@ -136,21 +155,10 @@ class RowParallelLinear(LinearBase):
         output_size: int,
         bias: bool = False,
     ):
-        tp_size = dist.get_world_size()
-        super().__init__(divide(input_size, tp_size), output_size, bias, 1)
+        super().__init__(input_size, output_size, bias)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        param_data = param.data
-        if param_data.ndim == 1:
-            param_data.copy_(loaded_weight)
-            return
-        shard_size = param_data.size(self.tp_dim)
-        start_idx = self.tp_rank * shard_size
-        loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
-        param_data.copy_(loaded_weight)
+        param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
-        if self.tp_size > 1:
-            dist.all_reduce(y)
-        return y
+        return F.linear(x, self.weight, self.bias)

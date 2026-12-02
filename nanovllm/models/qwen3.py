@@ -25,6 +25,7 @@ class Qwen3Attention(nn.Module):
         rope_theta: float = 10000,
         rope_scaling: dict | None = None,
     ) -> None:
+
         super().__init__()
         tp_size = dist.get_world_size()
         self.total_num_heads = num_heads
@@ -46,11 +47,13 @@ class Qwen3Attention(nn.Module):
             self.total_num_kv_heads,
             bias=qkv_bias,
         )
+
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
         )
+
         if isinstance(rope_scaling, dict):
             rope_theta = rope_scaling.get("rope_theta", rope_theta)
         self.rotary_emb = get_rope(
@@ -59,6 +62,7 @@ class Qwen3Attention(nn.Module):
             max_position=max_position,
             base=rope_theta,
         )
+
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -74,17 +78,17 @@ class Qwen3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        qkv = self.qkv_proj(hidden_states) # qkv 计算
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1) # reshape 成 [token, head, head_dim]
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        if not self.qkv_bias:
-            q = self.q_norm(q)
+        if not self.qkv_bias: # Qwen3 走这条分支
+            q = self.q_norm(q) # 在 head_dim 维上逐头归一化
             k = self.k_norm(k)
-        q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v)
-        output = self.o_proj(o.flatten(1, -1))
+        q, k = self.rotary_emb(positions, q, k) # 再加旋转位置
+        o = self.attn(q, k, v) # attention 计算
+        output = self.o_proj(o.flatten(1, -1)) # 把头维摊平后投影回 hidden
         return output
 
 
@@ -214,3 +218,4 @@ class Qwen3ForCausalLM(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.lm_head(hidden_states)
+
